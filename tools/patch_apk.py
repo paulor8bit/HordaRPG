@@ -12,7 +12,7 @@ PKG = "com.hordarpg.jogo"
 REPL = {
     "org.love2d.android": PKG,
     "LÖVE for Android": "Horda RPG",
-    "11.5a": "1.0",
+    "11.5a": "1.0.1",
     "org.love2d.android.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION": PKG + ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
     "org.love2d.android.androidx-startup": PKG + ".androidx-startup",
     # não abrir arquivos .love / downloads
@@ -94,10 +94,50 @@ def patch_manifest(data):
         if s in REPL:
             pool["strings"][i] = REPL[s]; n += 1
     newpool = build_pool(pool, data, 8)
-    rest = data[8 + pool["size"]:]
+    rest = remove_selector_launcher(data[8 + pool["size"]:], pool["strings"])
     out = bytearray(struct.pack("<HHI", 3, 8, 0)) + newpool + rest
     struct.pack_into("<I", out, 4, len(out))
     print("manifesto: %d strings trocadas" % n)
+    return bytes(out)
+
+
+def remove_selector_launcher(body, strings):
+    """Remove os <intent-filter> do SelectorActivity ("LÖVE Loader"), para não criar um 2º ícone."""
+    out = bytearray()
+    p = 0
+    in_selector = False
+    skip_depth = 0
+    removed = 0
+    while p < len(body):
+        typ, hsz, size = struct.unpack_from("<HHI", body, p)
+        chunk = body[p:p + size]
+        if typ == 0x0102:  # início de elemento
+            name = strings[struct.unpack_from("<I", chunk, 20)[0]]
+            astart, asize, acount = struct.unpack_from("<HHH", chunk, 24)
+            if skip_depth:
+                skip_depth += 1
+            elif name == "activity":
+                in_selector = False
+                for i in range(acount):
+                    a = 16 + astart + i * asize
+                    _, aname, raw, _, _, vtype, vdata = struct.unpack_from("<IIIHBBI", chunk, a)
+                    if strings[aname] == "name" and vtype == 0x03 and strings[vdata].endswith(".SelectorActivity"):
+                        in_selector = True
+            elif in_selector and name == "intent-filter":
+                skip_depth = 1; removed += 1
+        elif typ == 0x0103:  # fim de elemento
+            name = strings[struct.unpack_from("<I", chunk, 20)[0]]
+            if skip_depth:
+                skip_depth -= 1
+                p += size
+                continue
+            if name == "activity":
+                in_selector = False
+        if not skip_depth and not (typ == 0x0102 and skip_depth):
+            out += chunk
+        p += size
+    assert removed, "intent-filter do SelectorActivity não encontrado"
+    print("manifesto: %d intent-filter(s) do LÖVE Loader removido(s)" % removed)
     return bytes(out)
 
 
@@ -109,6 +149,7 @@ def patch_arsc(data):
     off = hsz + gpool["size"]
     love_paths = []
     patched = False
+    sel_off = 0
     while off < len(data):
         ctyp, chsz, csize = struct.unpack_from("<HHI", data, off)
         if ctyp == 0x0200:  # package
@@ -119,6 +160,7 @@ def patch_arsc(data):
             bool_id = types.index("bool") + 1
             draw_id = types.index("drawable") + 1
             k_embed = keys.index("embed")
+            k_sel = keys.index("selector_active")
             k_love = keys.index("love")
             p = off + chsz
             while p < off + csize:
@@ -146,12 +188,14 @@ def patch_arsc(data):
                             vtype = data[e + esz + 3]; vdata_off = e + esz + 4
                         if tid == bool_id and key == k_embed:
                             struct.pack_into("<I", data, vdata_off, 0xFFFFFFFF); patched = True
+                        if tid == bool_id and key == k_sel:  # desliga o "LÖVE Loader" em todas as versões
+                            struct.pack_into("<I", data, vdata_off, 0); sel_off += 1
                         if tid == draw_id and key == k_love and vtype == 0x03:
                             love_paths.append(gpool["strings"][struct.unpack_from("<I", data, vdata_off)[0]])
                 p += s2
         off += csize
     assert patched, "bool embed não encontrado"
-    print("resources.arsc: embed=true; ícones:", love_paths)
+    print("resources.arsc: embed=true, selector_active=false (%d); ícones:" % sel_off, love_paths)
     return bytes(data), love_paths
 
 

@@ -1,0 +1,4 @@
+build/
+*.keystore
+*.jks
+tools/love-11.5-android.apk
